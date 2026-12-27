@@ -247,9 +247,11 @@ pub fn tick(host: &mut dyn ClientHost) {
             Some(watch) => {
                 if watch.item != item {
                     watch.item = item;
-                    watch.attempts = 0;
                 }
+                // 手上还有东西说明这一格没空：清掉空槽计数和失败次数。补货点击落地后
+                // 也会走到这里，所以一次成功的补货会把 attempts 归零，能一直补下去。
                 watch.dry = 0;
+                watch.attempts = 0;
             }
             None => state.watches.push(Watch {
                 slot,
@@ -261,29 +263,27 @@ pub fn tick(host: &mut dyn ClientHost) {
     }
 
     let mut plan: Option<Vec<MenuClick>> = None;
-    // 0.3.0 自动补不死图腾：副手空着时，直接从背包存储格（其次快捷栏）换一个图腾进来。
-    // 副手有别的物品时不动；玩家选中的主手格也不会被抽走。这一下优先于普通补货：
-    // 保命的东西先补上，手上的方块下一 tick 再补。
-    if state.cooldown == 0
-        && slots.holds_known(OFF_HAND_SLOT)
-        && slots.held(OFF_HAND_SLOT).is_none()
-        && let Some(index) = totem_slot(host, &slots, selected as u32)
-    {
-        plan = Some(vec![MenuClick::Swap {
-            slot: index,
-            with: SwapWith::Offhand,
-        }]);
-        state.cooldown = COOLDOWN_TICKS;
-    }
     let mut finished: Vec<u32> = Vec::new();
     for watch in state.watches.iter_mut() {
         if plan.is_some() {
             break;
         }
-        // Something sits there again: the player put it there, or the last
-        // click's prediction landed. Either way the slot is not dry any more.
-        if slots.held(watch.slot).is_some() || !slots.holds_known(watch.slot) {
+        // The slot is no longer part of this menu's player slots (menu changed):
+        // stop watching it. A watch is only dropped for that, for giving up after
+        // MAX_ATTEMPTS failed clicks, or for having nothing left to refill.
+        if !slots.holds_known(watch.slot) {
             finished.push(watch.slot);
+            continue;
+        }
+        // Something sits there: the hand never emptied, the player put a stack
+        // there himself, or the last click's prediction landed. Either way the
+        // slot is not dry any more — keep watching it for the NEXT time it runs
+        // out (0.3.1: 以前这里把监听直接删掉了，等手上那摞用完时已经没有记录，
+        // 所以永远不补货).
+        if let Some(stack) = slots.held(watch.slot) {
+            watch.dry = 0;
+            watch.attempts = 0;
+            watch.item = stack.item();
             continue;
         }
         watch.dry = watch.dry.saturating_add(1);
@@ -310,6 +310,21 @@ pub fn tick(host: &mut dyn ClientHost) {
         }
         state.cooldown = COOLDOWN_TICKS;
         break;
+    }
+    // 自动补不死图腾：副手空着时，直接从背包存储格（其次快捷栏）换一个图腾进来。
+    // 副手有别的物品时不动；玩家选中的主手格也不会被抽走。排在普通补货之后：
+    // 手上刚用完的那一份先补上，图腾下一 tick 再换，不会因为图腾点击被拒而卡住补货。
+    if plan.is_none()
+        && state.cooldown == 0
+        && slots.holds_known(OFF_HAND_SLOT)
+        && slots.held(OFF_HAND_SLOT).is_none()
+        && let Some(index) = totem_slot(host, &slots, selected as u32)
+    {
+        plan = Some(vec![MenuClick::Swap {
+            slot: index,
+            with: SwapWith::Offhand,
+        }]);
+        state.cooldown = COOLDOWN_TICKS;
     }
     for slot in finished {
         state.watches.retain(|watch| watch.slot != slot);
