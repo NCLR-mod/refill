@@ -28,6 +28,7 @@
 //! Creative and spectator players are left alone: their stacks never run out.
 
 use std::sync::Mutex;
+use crate::watch::{State, OFF_HAND_SLOT, source_allowed};
 
 use mod_api::{ClientHost, GameMode, Identifier, ItemKey, ItemStack, MenuClick, MenuRef, MenuSlotKind, SwapWith};
 
@@ -39,9 +40,6 @@ const LAST_SLOT: u32 = 35;
 /// of the item.
 const HOTBAR_FIRST: u32 = 0;
 const HOTBAR_LAST: u32 = 8;
-
-/// The offhand, where a used item may have been.
-const OFF_HAND_SLOT: u32 = 40;
 
 /// Vanilla `InventoryMenu` slot numbers, for a menu the client layout cannot be
 /// asked about (no screen open): hotbar 0..8 sit at 36..44, the offhand at 45,
@@ -64,30 +62,11 @@ const MAX_ATTEMPTS: u8 = 3;
 /// 就不去动它，只有副手真的空着才补。
 const TOTEM_ID: &str = "minecraft:totem_of_undying";
 
-/// A hand worth watching: which slot, what it held, how long it has read empty
-/// since, and how many clicks that slot has already cost.
-struct Watch {
-    slot: u32,
-    item: ItemKey,
-    dry: u8,
-    attempts: u8,
-}
-
-/// What is remembered between ticks. Only the local player is watched, so the
-/// table needs no keys.
-struct State {
-    watches: Vec<Watch>,
-    cooldown: u8,
-}
-
-static STATE: Mutex<State> = Mutex::new(State {
-    watches: Vec::new(),
-    cooldown: 0,
-});
+static STATE: Mutex<State<ItemKey>> = Mutex::new(State::new());
 
 /// Lock the table, reading through a poisoned lock rather than panicking on
 /// every later call: one hook panic must not break the mod for the session.
-fn lock() -> std::sync::MutexGuard<'static, State> {
+fn lock() -> std::sync::MutexGuard<'static, State<ItemKey>> {
     STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -128,18 +107,18 @@ fn read(host: &mut dyn ClientHost, menu: MenuRef) -> Option<Slots> {
         known: Vec::new(),
     };
     if let Some(kinds) = menu.slot_kinds(host) {
+        let mut declared_player_slot = false;
         for (index, kind) in kinds.iter().enumerate() {
             let MenuSlotKind::Player(number) = kind else {
                 continue;
             };
-            slots.known.push(*number);
-            if let Some(Some(stack)) = menu.slot(host, index) {
-                slots.entries.push((*number, index, stack));
+            declared_player_slot = true;
+            if let Some(value) = menu.slot(host, index) {
+                slots.known.push(*number);
+                if let Some(stack) = value { slots.entries.push((*number, index, stack)); }
             }
         }
-    }
-    if !slots.known.is_empty() {
-        return Some(slots);
+        if declared_player_slot { return Some(slots); }
     }
     // No usable layout: only vanilla's inventory menu is worth reading, and a
     // menu that cannot even answer for its hotbar is not one.
@@ -150,14 +129,14 @@ fn read(host: &mut dyn ClientHost, menu: MenuRef) -> Option<Slots> {
         } else {
             number as usize
         };
-        slots.known.push(number);
-        if let Some(Some(stack)) = menu.slot(host, index) {
-            slots.entries.push((number, index, stack));
+        if let Some(value) = menu.slot(host, index) {
+            slots.known.push(number);
+            if let Some(stack) = value { slots.entries.push((number, index, stack)); }
         }
     }
-    slots.known.push(OFF_HAND_SLOT);
-    if let Some(Some(stack)) = menu.slot(host, MENU_OFF_HAND) {
-        slots.entries.push((OFF_HAND_SLOT, MENU_OFF_HAND, stack));
+    if let Some(value) = menu.slot(host, MENU_OFF_HAND) {
+        slots.known.push(OFF_HAND_SLOT);
+        if let Some(stack) = value { slots.entries.push((OFF_HAND_SLOT, MENU_OFF_HAND, stack)); }
     }
     Some(slots)
 }
@@ -169,13 +148,14 @@ fn read(host: &mut dyn ClientHost, menu: MenuRef) -> Option<Slots> {
 fn search(
     slots: &Slots,
     probe: &ItemStack,
-    exclude: u32,
+    destination: u32,
+    selected: u32,
     from: u32,
     to: u32,
 ) -> Option<(usize, u32)> {
     let mut best: Option<((u32, u32), (usize, u32))> = None;
     for (number, index, stack) in &slots.entries {
-        if *number == exclude || !(from..=to).contains(number) || !stack.same_item(probe) {
+        if !source_allowed(*number, destination, selected) || !(from..=to).contains(number) || !stack.same_item(probe) {
             continue;
         }
         let rank = (stack.count(), u32::MAX - stack.damage());
@@ -187,9 +167,9 @@ fn search(
 }
 
 /// The backpack first, the rest of the hotbar only if it has nothing.
-fn find(slots: &Slots, probe: &ItemStack, exclude: u32) -> Option<(usize, u32)> {
-    search(slots, probe, exclude, FIRST_SLOT, LAST_SLOT)
-        .or_else(|| search(slots, probe, exclude, HOTBAR_FIRST, HOTBAR_LAST))
+fn find(slots: &Slots, probe: &ItemStack, destination: u32, selected: u32) -> Option<(usize, u32)> {
+    search(slots, probe, destination, selected, FIRST_SLOT, LAST_SLOT)
+        .or_else(|| search(slots, probe, destination, selected, HOTBAR_FIRST, HOTBAR_LAST))
 }
 
 /// 找一格能换到副手的不死图腾：先背包存储格，再快捷栏；玩家当前选中的主手格
@@ -198,15 +178,21 @@ fn totem_slot(host: &dyn ClientHost, slots: &Slots, selected: u32) -> Option<usi
     let ident = Identifier::parse(TOTEM_ID).ok()?;
     let key = host.item_key(&ident)?;
     let probe = ItemStack::of(key);
-    search(slots, &probe, OFF_HAND_SLOT, FIRST_SLOT, LAST_SLOT)
-        .or_else(|| search(slots, &probe, selected, HOTBAR_FIRST, HOTBAR_LAST))
+    search(slots, &probe, OFF_HAND_SLOT, selected, FIRST_SLOT, LAST_SLOT)
+        .or_else(|| search(slots, &probe, OFF_HAND_SLOT, selected, HOTBAR_FIRST, HOTBAR_LAST))
         .map(|(index, _)| index)
 }
 
 /// One client tick: note what the hands hold, and refill a hand that ran dry.
 pub fn tick(host: &mut dyn ClientHost) {
+    // Do not interfere with drag/drop, chest transfers or number-key swaps.
+    // Reset instead of pausing old watches: a slot emptied in a GUI was manual.
+    if !host.playing() {
+        lock().reset();
+        return;
+    }
     let Some(player) = host.local_player() else {
-        lock().watches.clear();
+        lock().reset();
         return;
     };
     // Creative and spectator stacks never run out, and the creative inventory
@@ -215,50 +201,35 @@ pub fn tick(host: &mut dyn ClientHost) {
         player.game_mode(host),
         Some(GameMode::Creative) | Some(GameMode::Spectator)
     ) {
-        lock().watches.clear();
+        lock().reset();
         return;
     }
     let Some(selected) = player.selected_slot(host) else {
+        lock().reset();
         return;
     };
-    // The menu that is up: the player's own inventory while playing, or the
-    // container they have open, whose player slots are the same stack of slots.
+    let selected = selected as u32;
+    if selected > HOTBAR_LAST {
+        lock().reset();
+        return;
+    }
+    // With no screen open, the local player inventory is the only active menu.
     let Some(menu) = player.container_menu(host) else {
+        lock().reset();
         return;
     };
     let Some(slots) = read(host, menu) else {
+        lock().reset();
         return;
     };
 
     let mut guard = lock();
     let state = &mut *guard;
-    if state.cooldown > 0 {
-        state.cooldown -= 1;
-    }
-
-    // What the hand and the offhand hold right now is what may want replacing
-    // later.
-    for slot in [selected as u32, OFF_HAND_SLOT] {
-        let Some(stack) = slots.held(slot) else {
-            continue;
-        };
-        let item = stack.item();
-        match state.watches.iter_mut().find(|watch| watch.slot == slot) {
-            Some(watch) => {
-                if watch.item != item {
-                    watch.item = item;
-                }
-                // 手上还有东西说明这一格没空：清掉空槽计数和失败次数。补货点击落地后
-                // 也会走到这里，所以一次成功的补货会把 attempts 归零，能一直补下去。
-                watch.dry = 0;
-                watch.attempts = 0;
-            }
-            None => state.watches.push(Watch {
-                slot,
-                item,
-                dry: 0,
-                attempts: 0,
-            }),
+    // Forget every historical hotbar selection before any refill is planned.
+    state.begin_tick(selected);
+    for slot in [selected, OFF_HAND_SLOT] {
+        if let Some(stack) = slots.held(slot) {
+            state.observe_held(slot, stack.item());
         }
     }
 
@@ -291,7 +262,7 @@ pub fn tick(host: &mut dyn ClientHost) {
             continue;
         }
         let probe = ItemStack::of(watch.item);
-        let Some((index, _)) = find(&slots, &probe, watch.slot) else {
+        let Some((index, _)) = find(&slots, &probe, watch.slot, selected) else {
             // Nothing to put in its place: forget, so a stack looted later is
             // not quietly put into a hand the player may have filled himself.
             finished.push(watch.slot);
@@ -318,7 +289,7 @@ pub fn tick(host: &mut dyn ClientHost) {
         && state.cooldown == 0
         && slots.holds_known(OFF_HAND_SLOT)
         && slots.held(OFF_HAND_SLOT).is_none()
-        && let Some(index) = totem_slot(host, &slots, selected as u32)
+        && let Some(index) = totem_slot(host, &slots, selected)
     {
         plan = Some(vec![MenuClick::Swap {
             slot: index,
