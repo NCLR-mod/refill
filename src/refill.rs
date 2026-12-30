@@ -13,7 +13,8 @@
 //!
 //! - Every client tick the selected hotbar slot and the offhand are looked at.
 //!   While one holds something, its item is remembered.
-//! - When a remembered slot is seen empty, that hand ran out (the last block
+//! - When a remembered slot is seen empty and its item count has dropped across
+//!   the inventory, that hand ran out (the last block
 //!   placed, the tool worn through, the last apple eaten) and a matching stack
 //!   comes out of the backpack (9 to 35) first, then out of the rest of the
 //!   hotbar. The stack the hand had is what is looked for; a slot the player
@@ -89,6 +90,18 @@ impl Slots {
             .iter()
             .find(|(number, _, _)| *number == slot)
             .map(|(_, _, stack)| stack)
+    }
+
+    /// A partial menu cannot distinguish a transfer from consumption.
+    fn complete(&self) -> bool {
+        (0..36).all(|slot| self.holds_known(slot)) && self.holds_known(OFF_HAND_SLOT)
+    }
+
+    fn total(&self, item: ItemKey) -> u64 {
+        self.entries.iter()
+            .filter(|(number, _, stack)| (*number <= LAST_SLOT || *number == OFF_HAND_SLOT) && stack.item() == item)
+            .map(|(_, _, stack)| u64::from(stack.count()))
+            .sum()
     }
 
     fn holds_known(&self, slot: u32) -> bool {
@@ -223,13 +236,18 @@ pub fn tick(host: &mut dyn ClientHost) {
         return;
     };
 
+    if !slots.complete() {
+        lock().reset();
+        return;
+    }
+
     let mut guard = lock();
     let state = &mut *guard;
     // Forget every historical hotbar selection before any refill is planned.
     state.begin_tick(selected);
     for slot in [selected, OFF_HAND_SLOT] {
         if let Some(stack) = slots.held(slot) {
-            state.observe_held(slot, stack.item());
+            state.observe_held(slot, stack.item(), stack.count(), slots.total(stack.item()));
         }
     }
 
@@ -251,14 +269,21 @@ pub fn tick(host: &mut dyn ClientHost) {
         // slot is not dry any more — keep watching it for the NEXT time it runs
         // out (0.3.1: 以前这里把监听直接删掉了，等手上那摞用完时已经没有记录，
         // 所以永远不补货).
-        if let Some(stack) = slots.held(watch.slot) {
-            watch.dry = 0;
-            watch.attempts = 0;
-            watch.item = stack.item();
-            continue;
+        if slots.held(watch.slot).is_some() {
+            continue; // Already observed, including the new count and total.
         }
         watch.dry = watch.dry.saturating_add(1);
-        if watch.dry < DRY_TICKS || state.cooldown > 0 {
+        if watch.dry < DRY_TICKS {
+            continue;
+        }
+        // Wait for both sides of a possible slot transfer to arrive, then
+        // cancel conserved-count moves rather than pulling the stack back.
+        // Recheck on retries, too, in case the server corrects its inventory.
+        if !watch.was_consumed(slots.total(watch.item)) {
+            finished.push(watch.slot);
+            continue;
+        }
+        if state.cooldown > 0 {
             continue;
         }
         let probe = ItemStack::of(watch.item);
